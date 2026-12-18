@@ -308,6 +308,7 @@ private:
 };
 
 class nixlUcxThread;
+class nixlUcxDedicatedThread;
 
 /**
  * Engine with an optional single progress thread that progresses all shared
@@ -360,7 +361,7 @@ protected:
 
 private:
     std::unique_ptr<asio::io_context> io_;
-    std::vector<std::unique_ptr<nixlUcxThread>> dedicatedThreads_;
+    std::vector<std::unique_ptr<nixlUcxDedicatedThread>> dedicatedThreads_;
     size_t splitBatchSize_;
 };
 
