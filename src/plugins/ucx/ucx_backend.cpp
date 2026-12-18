@@ -16,6 +16,8 @@
  */
 
 #include "ucx_backend.h"
+#include "ucx_target_addresses.h"
+#include <poll.h>
 #include "ucx_sgl.h"
 #include "common/nixl_log.h"
 #include "serdes/serdes.h"
@@ -580,9 +582,17 @@ private:
 
 class nixlUcxDedicatedThread : public nixlUcxThread {
 public:
-    nixlUcxDedicatedThread(nixlUcxEngine *engine, asio::io_context &io)
+    nixlUcxDedicatedThread(nixlUcxEngine *engine, asio::io_context &io, int fd)
         : nixlUcxThread(engine, 1),
-          io_(io) {}
+          io_(io),
+          workerFd_(fd) {}
+
+    void
+    wake() const {
+        if (workerFd_ >= 0) {
+            ucp_worker_signal(getWorkers().front()->get());
+        }
+    }
 
     static nixlUcxDedicatedThread *
     getDedicatedThread() {
@@ -603,6 +613,15 @@ protected:
         while (!io_.stopped()) {
             if (!requests_.empty()) {
                 io_.poll_one();
+            } else if (workerFd_ >= 0) {
+                auto *worker = getWorkers().front();
+                worker->progressLoop();
+                const auto status = worker->arm();
+                // Check the shared queue after arming to avoid losing a concurrent post.
+                if (!io_.poll_one() && status == NIXL_SUCCESS && !io_.stopped()) {
+                    pollfd fd{workerFd_, POLLIN, 0};
+                    poll(&fd, 1, 10);
+                }
             } else {
                 NIXL_TRACE << "dedicated " << *this << " waiting for requests";
                 io_.run_one();
@@ -640,6 +659,7 @@ protected:
 
 private:
     asio::io_context &io_;
+    const int workerFd_;
     std::vector<nixlUcxChunkBackendReqH *> requests_;
 };
 
@@ -651,11 +671,21 @@ nixlUcxThreadPoolEngine::nixlUcxThreadPoolEngine(const nixlBackendInitParams &in
 
     const auto dedicated_workers = getDedicatedWorkers();
     io_.reset(new asio::io_context());
+    const bool advertise =
+        nixl::getBackendParamDefaulted(init_params.customParams, "advertise_dedicated_workers", 0u);
     dedicatedThreads_.reserve(dedicated_workers.size());
     for (size_t i = 0; i < dedicated_workers.size(); ++i) {
-        dedicatedThreads_.emplace_back(std::make_unique<nixlUcxDedicatedThread>(this, *io_));
+        const int fd = advertise ? dedicated_workers[i]->getEfd() : -1;
+        dedicatedThreads_.emplace_back(std::make_unique<nixlUcxDedicatedThread>(this, *io_, fd));
         dedicatedThreads_.back()->addWorker(dedicated_workers[i].get());
-        dedicatedThreads_.back()->start();
+    }
+    try {
+        for (auto &thread : dedicatedThreads_) {
+            thread->start();
+        }
+    } catch (...) {
+        io_->stop();
+        throw;
     }
 }
 
@@ -663,6 +693,7 @@ nixlUcxThreadPoolEngine::~nixlUcxThreadPoolEngine() {
     if (io_) {
         io_->stop();
         for (auto &thread : dedicatedThreads_) {
+            thread->wake();
             thread->join();
         }
     }
@@ -741,6 +772,10 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
         });
     }
 
+    // Asio can dispatch each chunk to any thread in this pool.
+    for (const auto &thread : dedicatedThreads_) {
+        thread->wake();
+    }
     future.wait();
     NIXL_TRACE << "sent " << *comp_handle << " with status: " << status.load();
     return status.load();
@@ -755,6 +790,14 @@ nixlUcxEngine::create(const nixlBackendInitParams &init_params) {
     nixlUcxEngine *engine;
     const size_t num_threads =
         nixl::getBackendParamDefaulted(init_params.customParams, "num_threads", 0u);
+    const auto advertise =
+        nixl::getBackendParamDefaulted(init_params.customParams, "advertise_dedicated_workers", 0u);
+    if (advertise > 1 || (advertise && (!num_threads || !init_params.enableProgTh))) {
+        nixl::throwRuntimeError(
+            "advertise_dedicated_workers must be 0 or 1 and requires num_threads > 0 "
+            "and progress enabled when set");
+    }
+
     if (num_threads > 0) {
         engine = new nixlUcxThreadPoolEngine(init_params, num_threads);
     } else if (init_params.enableProgTh) {
@@ -812,6 +855,14 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params, size_t nu
 
     auto &worker = workers_.front();
     workerAddr = worker->epAddr();
+    if (nixl::getBackendParamDefaulted(custom_params, "advertise_dedicated_workers", 0u)) {
+        std::string info(nixl::ucx::targetPrefix);
+        nixl::ucx::appendTarget(info, workerAddr);
+        for (const auto &target : getDedicatedWorkers()) {
+            nixl::ucx::appendTarget(info, target->epAddr());
+        }
+        workerAddr = std::move(info);
+    }
     worker->regAmCallback(nixl::ucx::am_cb_op_t::NOTIF_STR, notifAmCb, this);
 }
 
@@ -866,17 +917,23 @@ nixl_status_t nixlUcxEngine::disconnect(const std::string &remote_agent) {
 nixl_status_t nixlUcxEngine::loadRemoteConnInfo (const std::string &remote_agent,
                                                  const std::string &remote_conn_info)
 {
-    size_t size = remote_conn_info.size();
-    std::vector<char> addr(size);
+    auto addresses = nixl::ucx::targetAddresses(remote_conn_info);
+    if (addresses.empty()) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
 
     if(remoteConnMap.count(remote_agent)) {
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    nixlSerDes::_stringToBytes(addr.data(), remote_conn_info, size);
     std::shared_ptr<nixlUcxConnection> conn = std::make_shared<nixlUcxConnection>();
     for (const auto &uw : workers_) {
-        std::unique_ptr<nixlUcxEp> ep = uw->connect(addr.data());
+        // Shared endpoints carry notifications to the handler on remote worker zero.
+        size_t target = 0;
+        if (addresses.size() > 1 && uw->getId() >= numSharedWorkers_) {
+            target = 1 + (uw->getId() - numSharedWorkers_) % (addresses.size() - 1);
+        }
+        std::unique_ptr<nixlUcxEp> ep = uw->connect(addresses[target].data());
         if (!ep) {
             return NIXL_ERR_BACKEND;
         }
